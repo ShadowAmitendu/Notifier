@@ -20,7 +20,14 @@
     <RuntimeIdentifiers>win-x86;win-x64;win-arm64</RuntimeIdentifiers>
     <DisableWinExeEntrypoint>true</DisableWinExeEntrypoint>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Notifier.Tests\**</DefaultItemExcludes>
   </PropertyGroup>
+
+  <Target Name="ExcludePlaywrightFromPri" BeforeTargets="_GenerateProjectPriConfigurationFiles">
+    <ItemGroup>
+      <PriOutputs Remove="@(PriOutputs)" Condition="'%(PriOutputs.NuGetPackageId)' == 'Microsoft.Playwright'" />
+    </ItemGroup>
+  </Target>
 
   <Target Name="CopyXamlResourcesForPublish" AfterTargets="Publish">
     <ItemGroup>
@@ -44,9 +51,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.2.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
-    <PackageReference Include="HtmlAgilityPack" Version="1.12.4" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.65.1" />
+    <PackageReference Include="AngleSharp" Version="1.11.0" />
   </ItemGroup>
 
 </Project>

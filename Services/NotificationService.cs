@@ -1,99 +1,165 @@
+using System;
+using System.Diagnostics;
 using System.Windows.Forms;
+using Microsoft.Windows.AppNotifications;
+using Microsoft.Windows.AppNotifications.Builder;
+using Notifier.Models;
 
 namespace Notifier.Services
 {
-    public class NotificationService
+    public sealed class NotificationService
     {
         private readonly NotifyIcon _notifyIcon;
+        private readonly Action? _showMainWindowAction;
+        private bool _registered;
 
-        public NotificationService(NotifyIcon notifyIcon)
+        private static readonly object _soundLock = new();
+        private static Windows.Media.Playback.MediaPlayer? _mediaPlayer;
+
+        public NotificationService(NotifyIcon notifyIcon, Action? showMainWindowAction = null)
         {
             _notifyIcon = notifyIcon;
+            _showMainWindowAction = showMainWindowAction;
         }
 
-        public void ShowStartup(int siteCount)
+        public void Initialize()
         {
-            string message = siteCount == 1 
-                ? "Monitoring 1 site for updates." 
-                : $"Monitoring {siteCount} sites for updates.";
-            
-            _notifyIcon.ShowBalloonTip(
-                3000, 
-                "Site Notifier Started", 
-                message, 
-                ToolTipIcon.Info
-            );
+            if (_registered) return;
+
+            try
+            {
+                AppNotificationManager.Default.NotificationInvoked += OnNotificationInvoked;
+                AppNotificationManager.Default.Register();
+                _registered = true;
+                RollingFileLogger.Info("Notifications", "AppNotificationManager registered.");
+            }
+            catch (Exception ex)
+            {
+                RollingFileLogger.Error("Notifications", "AppNotificationManager registration failed; balloon fallback active.", ex);
+            }
         }
 
-        public void ShowUpdate(string siteName, string url)
+        public void HandleActivation(AppNotificationActivatedEventArgs args)
         {
             try
             {
-                string escapedSiteName = System.Security.SecurityElement.Escape(siteName);
-                string escapedUrl = System.Security.SecurityElement.Escape(url);
+                if (args.Arguments != null &&
+                    args.Arguments.TryGetValue("url", out string? url) &&
+                    !string.IsNullOrWhiteSpace(url))
+                {
+                    OpenUrlInDefaultBrowser(url);
+                    return;
+                }
 
-                string toastXml = $@"
-<toast launch=""{escapedUrl}"">
-  <visual>
-    <binding template=""ToastGeneric"">
-      <text>Site Updated!</text>
-      <text>Changes detected on {escapedSiteName}.</text>
-      <text>{escapedUrl}</text>
-    </binding>
-  </visual>
-  <actions>
-    <action content=""Visit Site"" arguments=""{escapedUrl}"" activationType=""protocol""/>
-    <action content=""Dismiss"" arguments=""dismiss"" activationType=""background""/>
-  </actions>
-</toast>";
-
-                var xmlDoc = new Windows.Data.Xml.Dom.XmlDocument();
-                xmlDoc.LoadXml(toastXml);
-                var toast = new Windows.UI.Notifications.ToastNotification(xmlDoc);
-                Windows.UI.Notifications.ToastNotificationManager.CreateToastNotifier().Show(toast);
+                _showMainWindowAction?.Invoke();
             }
-            catch (System.Exception ex)
+            catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Failed to send native toast: {ex.Message}");
-                // Fallback to balloon tip with warning (alert) icon
+                RollingFileLogger.Error("Notifications", "Error handling toast activation.", ex);
+            }
+        }
+
+        public void ShowUpdate(SiteEntry site, string summary, string? openUrl = null)
+        {
+            string targetUrl = !string.IsNullOrWhiteSpace(openUrl) ? openUrl : site.Url;
+            string body = string.IsNullOrWhiteSpace(summary) ? "Changes detected on page." : summary;
+
+            try
+            {
+                var builder = new AppNotificationBuilder()
+                    .AddArgument("action", "open")
+                    .AddArgument("url", targetUrl)
+                    .AddText($"{site.Name} updated")
+                    .AddText(Truncate(body, 220))
+                    .AddButton(new AppNotificationButton("Open site")
+                        .AddArgument("action", "open")
+                        .AddArgument("url", targetUrl));
+
+                AppNotificationManager.Default.Show(builder.BuildNotification());
+            }
+            catch (Exception ex)
+            {
+                RollingFileLogger.Error("Notifications", "AppNotificationManager.Show failed; falling back to tray balloon.", ex);
                 _notifyIcon.ShowBalloonTip(
                     5000,
-                    "Site Updated!",
-                    $"Changes detected on {siteName}.\nClick to visit: {url}",
-                    ToolTipIcon.Warning
-                );
+                    $"{site.Name} updated",
+                    Truncate(body, 200),
+                    ToolTipIcon.Info);
             }
         }
 
-        public void ShowError(string siteName, string error)
+        public void ShowInfoBalloon(string title, string message)
         {
-            _notifyIcon.ShowBalloonTip(
-                5000,
-                $"Error checking {siteName}",
-                error,
-                ToolTipIcon.Warning
-            );
+            _notifyIcon.ShowBalloonTip(3500, title, message, ToolTipIcon.Info);
         }
 
-        private static Windows.Media.Playback.MediaPlayer? _mediaPlayer;
+        private void OnNotificationInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
+        {
+            HandleActivation(args);
+        }
+
+        public static void OpenUrlInDefaultBrowser(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                RollingFileLogger.Warn("Notifications", "Blocked toast activation with non-HTTP(S) URI.");
+                return;
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = uri.ToString(),
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                RollingFileLogger.Error("Notifications", "Failed to open site URL in default browser.", ex);
+            }
+        }
 
         public static void PlaySound(string filePath)
         {
             if (string.IsNullOrEmpty(filePath) || !System.IO.File.Exists(filePath)) return;
 
-            try
+            lock (_soundLock)
             {
-                if (_mediaPlayer == null)
+                try
                 {
-                    _mediaPlayer = new Windows.Media.Playback.MediaPlayer();
+                    _mediaPlayer ??= new Windows.Media.Playback.MediaPlayer();
+                    _mediaPlayer.Source = Windows.Media.Core.MediaSource.CreateFromUri(new Uri(filePath));
+                    _mediaPlayer.Play();
                 }
-                _mediaPlayer.Source = Windows.Media.Core.MediaSource.CreateFromUri(new System.Uri(filePath));
-                _mediaPlayer.Play();
+                catch (Exception ex)
+                {
+                    RollingFileLogger.Error("Notifications", "Failed to play notification sound.", ex);
+                }
             }
-            catch (System.Exception ex)
+        }
+
+        public static void DisposeSoundPlayer()
+        {
+            lock (_soundLock)
             {
-                System.Diagnostics.Debug.WriteLine($"Failed to play sound: {ex.Message}");
+                try
+                {
+                    _mediaPlayer?.Dispose();
+                }
+                catch { }
+                finally
+                {
+                    _mediaPlayer = null;
+                }
             }
+        }
+
+        private static string Truncate(string text, int maxLen)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length <= maxLen) return text;
+            return text[..(maxLen - 3)] + "...";
         }
     }
 }

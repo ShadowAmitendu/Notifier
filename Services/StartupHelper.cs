@@ -1,7 +1,6 @@
 using System;
-using System.Windows.Forms;
-using Microsoft.Win32;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace Notifier.Services
 {
@@ -23,18 +22,15 @@ namespace Notifier.Services
             }
         }
 
-        public static bool IsStartupEnabled()
+        public static async Task<bool> IsStartupEnabledAsync()
         {
             if (IsPackaged())
             {
                 try
                 {
-                    return Task.Run(async () =>
-                    {
-                        var task = await Windows.ApplicationModel.StartupTask.GetAsync(PackagedTaskId);
-                        return task.State == Windows.ApplicationModel.StartupTaskState.Enabled ||
-                               task.State == Windows.ApplicationModel.StartupTaskState.EnabledByPolicy;
-                    }).Result;
+                    var task = await Windows.ApplicationModel.StartupTask.GetAsync(PackagedTaskId).AsTask().ConfigureAwait(false);
+                    return task.State == Windows.ApplicationModel.StartupTaskState.Enabled ||
+                           task.State == Windows.ApplicationModel.StartupTaskState.EnabledByPolicy;
                 }
                 catch
                 {
@@ -53,52 +49,62 @@ namespace Notifier.Services
             }
         }
 
-        public static async Task SetStartupAsync(bool enable)
+        public static async Task<(bool Success, string? ErrorMessage)> SetStartupAsync(bool enable)
         {
             if (IsPackaged())
             {
                 try
                 {
-                    var task = await Windows.ApplicationModel.StartupTask.GetAsync(PackagedTaskId);
+                    var task = await Windows.ApplicationModel.StartupTask.GetAsync(PackagedTaskId).AsTask().ConfigureAwait(false);
                     if (enable)
                     {
-                        var state = await task.RequestEnableAsync();
+                        var state = await task.RequestEnableAsync().AsTask().ConfigureAwait(false);
                         if (state == Windows.ApplicationModel.StartupTaskState.DisabledByUser)
                         {
-                            MessageBox.Show("Startup has been disabled in Task Manager. Please enable it under the Startup Apps tab in Task Manager or Windows Settings.", 
-                                            "Startup Disabled", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return (false, "Startup has been disabled in Task Manager. Please enable it under Startup Apps in Windows Settings.");
                         }
                     }
                     else
                     {
                         task.Disable();
                     }
+                    return (true, null);
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show($"Failed to configure startup task: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    RollingFileLogger.Error("StartupHelper", "Failed to configure packaged startup task.", ex);
+                    return (false, $"Failed to configure startup task: {ex.Message}");
                 }
-                return;
             }
 
             try
             {
-                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true);
-                if (key == null) return;
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
+                if (key == null)
+                {
+                    return (false, "Could not open Windows Run registry key.");
+                }
 
                 if (enable)
                 {
-                    string executablePath = Application.ExecutablePath;
-                    key.SetValue(AppName, $"\"{executablePath}\"");
+                    string? executablePath = Environment.ProcessPath;
+                    if (string.IsNullOrWhiteSpace(executablePath))
+                    {
+                        return (false, "Could not resolve executable path for startup registration.");
+                    }
+                    key.SetValue(AppName, $"\"{executablePath}\" --minimized");
                 }
                 else
                 {
-                    key.DeleteValue(AppName, false);
+                    key.DeleteValue(AppName, throwOnMissingValue: false);
                 }
+
+                return (true, null);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Failed to configure startup registry: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                RollingFileLogger.Error("StartupHelper", "Failed to configure startup registry key.", ex);
+                return (false, $"Failed to configure startup registry: {ex.Message}");
             }
         }
     }

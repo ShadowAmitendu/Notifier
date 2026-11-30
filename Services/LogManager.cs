@@ -13,36 +13,18 @@ namespace Notifier.Services
             "SiteNotifier"
         );
         private static readonly string LogPath = Path.Combine(AppDir, "history_logs.json");
-        private const int MaxLogEntries = 200;
+        private const int MaxLogEntries = 500;
 
-        private static readonly object _lock = new object();
+        private static readonly object _lock = new();
+        private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+        private static List<CheckLogEntry>? _cache;
 
         public static List<CheckLogEntry> LoadLogs()
         {
             lock (_lock)
             {
-                try
-                {
-                    if (!Directory.Exists(AppDir))
-                    {
-                        Directory.CreateDirectory(AppDir);
-                    }
-
-                    if (File.Exists(LogPath))
-                    {
-                        string json = File.ReadAllText(LogPath);
-                        var logs = JsonSerializer.Deserialize<List<CheckLogEntry>>(json);
-                        if (logs != null)
-                        {
-                            return logs;
-                        }
-                    }
-                }
-                catch
-                {
-                    // Fallback to empty list
-                }
-                return new List<CheckLogEntry>();
+                var cache = EnsureLoadedUnlocked();
+                return new List<CheckLogEntry>(cache);
             }
         }
 
@@ -52,37 +34,29 @@ namespace Notifier.Services
             {
                 try
                 {
-                    var logs = LoadLogs();
+                    var cache = EnsureLoadedUnlocked();
                     var newEntry = new CheckLogEntry
                     {
                         SiteId = siteId,
                         SiteName = siteName,
-                        Url = url,
+                        Url = RollingFileLogger.SanitizeUrl(url),
                         Status = status,
-                        Details = details,
+                        Details = RollingFileLogger.SanitizeText(details),
                         Timestamp = DateTime.Now
                     };
 
-                    logs.Insert(0, newEntry); // Prepend so latest shows first
+                    cache.Insert(0, newEntry);
 
-                    // Cap size
-                    if (logs.Count > MaxLogEntries)
+                    if (cache.Count > MaxLogEntries)
                     {
-                        logs = logs.GetRange(0, MaxLogEntries);
+                        cache.RemoveRange(MaxLogEntries, cache.Count - MaxLogEntries);
                     }
 
-                    if (!Directory.Exists(AppDir))
-                    {
-                        Directory.CreateDirectory(AppDir);
-                    }
-
-                    var options = new JsonSerializerOptions { WriteIndented = true };
-                    string json = JsonSerializer.Serialize(logs, options);
-                    File.WriteAllText(LogPath, json);
+                    SaveUnlocked(cache);
                 }
                 catch
                 {
-                    // Ignore failures to avoid crashing background operations
+                    // Never crash background operations
                 }
             }
         }
@@ -93,6 +67,7 @@ namespace Notifier.Services
             {
                 try
                 {
+                    _cache = new List<CheckLogEntry>();
                     if (File.Exists(LogPath))
                     {
                         File.Delete(LogPath);
@@ -111,18 +86,16 @@ namespace Notifier.Services
             {
                 try
                 {
-                    var logs = LoadLogs();
-                    int initialCount = logs.Count;
+                    var cache = EnsureLoadedUnlocked();
+                    int initialCount = cache.Count;
                     var cutoff = DateTime.Now.AddDays(-olderThanDays);
-                    
-                    logs.RemoveAll(log => log.Timestamp < cutoff);
-                    int removedCount = initialCount - logs.Count;
+
+                    cache.RemoveAll(log => log.Timestamp < cutoff);
+                    int removedCount = initialCount - cache.Count;
 
                     if (removedCount > 0)
                     {
-                        var options = new JsonSerializerOptions { WriteIndented = true };
-                        string json = JsonSerializer.Serialize(logs, options);
-                        File.WriteAllText(LogPath, json);
+                        SaveUnlocked(cache);
                     }
 
                     return removedCount;
@@ -132,6 +105,42 @@ namespace Notifier.Services
                     return 0;
                 }
             }
+        }
+
+        private static List<CheckLogEntry> EnsureLoadedUnlocked()
+        {
+            if (_cache != null) return _cache;
+
+            try
+            {
+                Directory.CreateDirectory(AppDir);
+                if (File.Exists(LogPath))
+                {
+                    string json = File.ReadAllText(LogPath);
+                    var logs = JsonSerializer.Deserialize<List<CheckLogEntry>>(json);
+                    if (logs != null)
+                    {
+                        _cache = logs;
+                        return _cache;
+                    }
+                }
+            }
+            catch
+            {
+                // Fallback to empty cache
+            }
+
+            _cache = new List<CheckLogEntry>();
+            return _cache;
+        }
+
+        private static void SaveUnlocked(List<CheckLogEntry> logs)
+        {
+            Directory.CreateDirectory(AppDir);
+            string json = JsonSerializer.Serialize(logs, JsonOptions);
+            string tempPath = LogPath + ".tmp";
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, LogPath, overwrite: true);
         }
     }
 }

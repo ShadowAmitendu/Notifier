@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using Notifier.Services.Checkers;
 
 namespace Notifier.Services
 {
@@ -29,17 +30,17 @@ namespace Notifier.Services
 
     public static class UpdateManager
     {
-        public static async Task<ReleaseInfo?> GetLatestReleaseAsync()
+        public static async Task<ReleaseInfo?> GetLatestReleaseAsync(CancellationToken cancellationToken = default)
         {
-            using var client = new HttpClient();
-            client.DefaultRequestHeaders.Add("User-Agent", "Notifier-App-Updater");
+            using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ShadowAmitendu/Notifier/releases/latest");
+            request.Headers.UserAgent.ParseAdd("Notifier-App-Updater");
 
             try
             {
-                var response = await client.GetAsync("https://api.github.com/repos/ShadowAmitendu/Notifier/releases/latest");
+                using var response = await HttpClientProvider.Client.SendAsync(request, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode) return null;
 
-                var json = await response.Content.ReadAsStringAsync();
+                var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 return JsonSerializer.Deserialize<ReleaseInfo>(json);
             }
             catch
@@ -49,26 +50,28 @@ namespace Notifier.Services
         }
 
         public static async Task DownloadFileWithProgressAsync(
-            string url, 
-            string destinationPath, 
-            IProgress<double> progress, 
+            string url,
+            string destinationPath,
+            IProgress<double> progress,
             CancellationToken cancellationToken)
         {
-            using var client = new HttpClient();
-            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.UserAgent.ParseAdd("Notifier-App-Updater");
+
+            using var response = await HttpClientProvider.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
             var totalBytes = response.Content.Headers.ContentLength ?? -1L;
-            using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             using var fileStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
 
             var buffer = new byte[8192];
             var totalRead = 0L;
             int read;
 
-            while ((read = await contentStream.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
+            while ((read = await contentStream.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)) > 0)
             {
-                await fileStream.WriteAsync(buffer, 0, read, cancellationToken);
+                await fileStream.WriteAsync(buffer, 0, read, cancellationToken).ConfigureAwait(false);
                 totalRead += read;
 
                 if (totalBytes != -1)
@@ -100,8 +103,11 @@ Write-Host ""1. Installing certificate... (Please approve UAC prompts if they ap
 $cert1 = Start-Process certutil.exe -ArgumentList ""-addstore -f root `""$cerPath`"""" -Verb RunAs -Wait -PassThru
 $cert2 = Start-Process certutil.exe -ArgumentList ""-addstore -f TrustedPeople `""$cerPath`"""" -Verb RunAs -Wait -PassThru
 
-Write-Host ""2. Closing running application instances..."" -ForegroundColor Yellow
-Start-Sleep -Seconds 1
+Write-Host ""2. Waiting for Notifier to shut down cleanly..."" -ForegroundColor Yellow
+$deadline = (Get-Date).AddSeconds(6)
+while ((Get-Process -Name Notifier -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {{
+    Start-Sleep -Milliseconds 250
+}}
 Stop-Process -Name Notifier -Force -ErrorAction SilentlyContinue
 
 Write-Host ""3. Installing the updated app package..."" -ForegroundColor Yellow
@@ -125,7 +131,7 @@ try {{
                 FileName = "powershell.exe",
                 Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
                 UseShellExecute = true,
-                CreateNoWindow = false // Show the console window to the user
+                CreateNoWindow = false
             };
             System.Diagnostics.Process.Start(startInfo);
         }

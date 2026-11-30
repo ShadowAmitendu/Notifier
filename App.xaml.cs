@@ -1,11 +1,13 @@
 using System;
-using System.Collections.Generic;
-using System.Diagnostics;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
-using Notifier.Models;
+using Microsoft.Windows.AppLifecycle;
+using Microsoft.Windows.AppNotifications;
 using Notifier.Services;
+using Notifier.Services.Checkers;
 
 namespace Notifier
 {
@@ -21,65 +23,51 @@ namespace Notifier
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
-        private const int SW_HIDE = 0;
         private const int SW_SHOW = 5;
 
+        private readonly CancellationTokenSource _appShutdownCts = new();
         private System.Windows.Forms.NotifyIcon? _notifyIcon;
         private System.Windows.Forms.ContextMenuStrip? _contextMenu;
+        private System.Windows.Forms.ToolStripMenuItem? _pauseResumeMenuItem;
         private System.Drawing.Icon? _appIcon;
-        private DispatcherTimer? _checkTimer;
         private NotificationService? _notificationService;
-        
-        private string _lastClickedUrl = string.Empty;
-        private bool _isChecking = false;
-
-        public bool IsChecking => _isChecking;
-        public DateTime? NextCheckTime
-        {
-            get
-            {
-                var config = ConfigManager.Load();
-                if (!config.Settings.IsMonitoringEnabled || config.Sites.Count == 0)
-                {
-                    return null;
-                }
-
-                DateTime? earliest = null;
-                foreach (var site in config.Sites)
-                {
-                    var next = site.NextCheck;
-                    if (next == null)
-                    {
-                        return DateTime.Now; // Due immediately
-                    }
-                    if (earliest == null || next < earliest)
-                    {
-                        earliest = next;
-                    }
-                }
-                return earliest;
-            }
-        }
+        private MonitoringEngine? _monitoringEngine;
+        private int _isExiting;
 
         public static MainWindow? m_mainWindow;
+
+        public MonitoringEngine? Engine => _monitoringEngine;
+        public NotificationService? Notifications => _notificationService;
+        public bool IsChecking => _monitoringEngine?.IsChecking ?? false;
 
         public App()
         {
             this.InitializeComponent();
+            RollingFileLogger.Initialize();
+
             this.UnhandledException += App_UnhandledException;
-            AppDomain.CurrentDomain.UnhandledException += (s, e) => {
-                try {
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+            {
+                try
+                {
+                    if (e.ExceptionObject is Exception ex)
+                    {
+                        RollingFileLogger.Error("UnhandledDomain", "Fatal AppDomain exception.", ex);
+                    }
                     string appDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SiteNotifier");
                     System.IO.Directory.CreateDirectory(appDir);
                     System.IO.File.WriteAllText(System.IO.Path.Combine(appDir, "crash_domain.txt"), e.ExceptionObject.ToString());
-                } catch {}
+                }
+                catch { }
             };
-            TaskScheduler.UnobservedTaskException += (s, e) => {
-                try {
-                    string appDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SiteNotifier");
-                    System.IO.Directory.CreateDirectory(appDir);
-                    System.IO.File.WriteAllText(System.IO.Path.Combine(appDir, "crash_task.txt"), e.Exception.ToString());
-                } catch {}
+            TaskScheduler.UnobservedTaskException += (s, e) =>
+            {
+                try
+                {
+                    RollingFileLogger.Error("UnobservedTask", "Unobserved task exception.", e.Exception);
+                    e.SetObserved();
+                }
+                catch { }
             };
         }
 
@@ -87,6 +75,7 @@ namespace Notifier
         {
             try
             {
+                RollingFileLogger.Error("UnhandledUI", "Unhandled WinUI exception.", e.Exception);
                 string appDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SiteNotifier");
                 System.IO.Directory.CreateDirectory(appDir);
                 System.IO.File.WriteAllText(System.IO.Path.Combine(appDir, "crash.txt"), e.Exception.ToString());
@@ -96,41 +85,27 @@ namespace Notifier
 
         protected override void OnLaunched(LaunchActivatedEventArgs args)
         {
-            // Set up single-instance activation redirection
-            var appInstance = Microsoft.Windows.AppLifecycle.AppInstance.GetCurrent();
-            appInstance.Activated += (s, e) =>
-            {
-                if (m_mainWindow != null)
-                {
-                    m_mainWindow.DispatcherQueue.TryEnqueue(() =>
-                    {
-                        ShowMainWindow();
-                    });
-                }
-                else
-                {
-                    ShowMainWindow();
-                }
-            };
-
-            // Initialize Config & Settings
             var config = ConfigManager.Load();
 
-            // Set up dynamic tray icon
+            var appInstance = AppInstance.GetCurrent();
+            appInstance.Activated += OnAppInstanceActivated;
+
             _appIcon = CreateAppIcon();
 
-            // Setup default Context Menu
             _contextMenu = new System.Windows.Forms.ContextMenuStrip();
-
-            _contextMenu.Items.Add("Check Now", null, async (s, e) => await PerformChecksAsync(forceNotification: true));
+            _contextMenu.Items.Add("Check Now", null, async (s, e) => await CheckNowAsync());
+            _pauseResumeMenuItem = new System.Windows.Forms.ToolStripMenuItem(
+                config.Settings.IsMonitoringEnabled ? "Pause Monitoring" : "Resume Monitoring",
+                null,
+                (s, e) => ToggleMonitoringEnabled());
+            _contextMenu.Items.Add(_pauseResumeMenuItem);
             _contextMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
             _contextMenu.Items.Add("Add Site...", null, (s, e) => ShowAddSiteWindow());
             _contextMenu.Items.Add("Manage Sites...", null, (s, e) => ShowMainWindow());
             _contextMenu.Items.Add("Settings...", null, (s, e) => ShowSettingsWindow());
             _contextMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
-            _contextMenu.Items.Add("Exit", null, (s, e) => ExitApp());
+            _contextMenu.Items.Add("Exit", null, async (s, e) => await ExitAppAsync());
 
-            // Initialize NotifyIcon
             _notifyIcon = new System.Windows.Forms.NotifyIcon
             {
                 Icon = _appIcon,
@@ -138,52 +113,154 @@ namespace Notifier
                 Visible = true,
                 ContextMenuStrip = _contextMenu
             };
-
-            _notifyIcon.BalloonTipClicked += OnBalloonTipClicked;
             _notifyIcon.DoubleClick += (s, e) => ShowMainWindow();
 
-            _notificationService = new NotificationService(_notifyIcon);
+            _notificationService = new NotificationService(_notifyIcon, () =>
+            {
+                m_mainWindow?.DispatcherQueue.TryEnqueue(ShowMainWindow);
+            });
+            _notificationService.Initialize();
 
-            // Pre-create and show the main window
-            ShowMainWindow();
-            
-            // Setup periodic DispatcherTimer
-            ConfigureTimer();
+            _monitoringEngine = new MonitoringEngine(_notificationService, config.Settings.MaxConcurrency);
+            _monitoringEngine.ChecksUpdated += () =>
+            {
+                m_mainWindow?.DispatcherQueue.TryEnqueue(() =>
+                {
+                    m_mainWindow?.LoadSites();
+                    m_mainWindow?.LoadLogs();
+                    UpdateTrayStatus();
+                });
+            };
+            _monitoringEngine.CheckingStateChanged += _ =>
+            {
+                m_mainWindow?.DispatcherQueue.TryEnqueue(() =>
+                {
+                    m_mainWindow?.RefreshCheckStateFromEngine();
+                    UpdateTrayStatus();
+                });
+            };
 
-            // Run initial check (startup check) asynchronously
+            var initialActivated = appInstance.GetActivatedEventArgs();
+            bool launchedFromNotification = initialActivated.Kind == ExtendedActivationKind.AppNotification;
+            if (launchedFromNotification && initialActivated.Data is AppNotificationActivatedEventArgs notifArgs)
+            {
+                _notificationService.HandleActivation(notifArgs);
+            }
+
+            bool hasMinimizedArg = Environment.GetCommandLineArgs()
+                .Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase)
+                       || a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
+            bool startHidden = launchedFromNotification || hasMinimizedArg || config.Settings.StartMinimized;
+
+            m_mainWindow = new MainWindow();
+            if (!startHidden)
+            {
+                ShowMainWindow();
+            }
+
+            UpdateTrayStatus();
+            _monitoringEngine.Start();
+
+            // Check & install Playwright Chromium asynchronously on first run
             _ = Task.Run(async () =>
             {
-                await Task.Delay(1500); // Allow tray initialization to settle
-                // Perform check on the Dispatcher Queue thread
-                m_mainWindow?.DispatcherQueue.TryEnqueue(async () =>
+                try
                 {
-                    await PerformChecksAsync(forceNotification: true, isStartup: true);
-                });
+                    bool installed = await PlaywrightBrowserHost.Instance
+                        .IsChromiumInstalledAsync(_appShutdownCts.Token)
+                        .ConfigureAwait(false);
+                    if (!installed)
+                    {
+                        await PlaywrightBrowserHost.Instance
+                            .EnsureChromiumInstalledAsync(_appShutdownCts.Token)
+                            .ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    RollingFileLogger.Error("App", "First-run Playwright verification failed.", ex);
+                }
             });
         }
 
-        public void ConfigureTimer()
+        private void OnAppInstanceActivated(object? sender, AppActivationArguments args)
         {
-            var config = ConfigManager.Load();
-
-            if (_checkTimer == null)
+            if (args.Kind == ExtendedActivationKind.AppNotification &&
+                args.Data is AppNotificationActivatedEventArgs notifArgs)
             {
-                _checkTimer = new DispatcherTimer();
-                _checkTimer.Tick += async (s, e) => await PerformChecksAsync(forceNotification: false);
-            }
-            else
-            {
-                _checkTimer.Stop();
-            }
-
-            if (!config.Settings.IsMonitoringEnabled)
-            {
+                _notificationService?.HandleActivation(notifArgs);
                 return;
             }
 
-            // Run check timer every 30 seconds to evaluate if any site is due
-            _checkTimer.Interval = TimeSpan.FromSeconds(30);
-            _checkTimer.Start();
+            if (m_mainWindow != null)
+            {
+                m_mainWindow.DispatcherQueue.TryEnqueue(ShowMainWindow);
+            }
+        }
+
+        public void ToggleMonitoringEnabled()
+        {
+            var config = ConfigManager.Load();
+            config.Settings.IsMonitoringEnabled = !config.Settings.IsMonitoringEnabled;
+            ConfigManager.Save(config);
+
+            _monitoringEngine?.TriggerEvaluation();
+            UpdateTrayStatus();
+
+            m_mainWindow?.DispatcherQueue.TryEnqueue(() =>
+            {
+                m_mainWindow?.SyncMonitoringStateFromConfig();
+            });
+        }
+
+        public void UpdateTrayStatus()
+        {
+            var config = ConfigManager.Load();
+            bool enabled = config.Settings.IsMonitoringEnabled;
+            int activeCount = config.Sites.Count(s => s.IsEnabled);
+
+            if (_pauseResumeMenuItem != null)
+            {
+                _pauseResumeMenuItem.Text = enabled ? "Pause Monitoring" : "Resume Monitoring";
+            }
+
+            if (_notifyIcon != null)
+            {
+                string statusText;
+                if (IsChecking)
+                {
+                    statusText = $"Notifier • Checking ({activeCount} sites)";
+                }
+                else if (!enabled)
+                {
+                    statusText = "Notifier • Paused";
+                }
+                else
+                {
+                    statusText = activeCount == 1
+                        ? "Notifier • Active (1 site)"
+                        : $"Notifier • Active ({activeCount} sites)";
+                }
+
+                // WinForms NotifyIcon.Text enforces max 63 characters
+                _notifyIcon.Text = statusText.Length > 63 ? statusText[..63] : statusText;
+            }
+        }
+
+        public async Task CheckNowAsync(CancellationToken cancellationToken = default)
+        {
+            if (_monitoringEngine == null) return;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(_appShutdownCts.Token, cancellationToken);
+            await _monitoringEngine.CheckAllNowAsync(linked.Token).ConfigureAwait(false);
+        }
+
+        public async Task<bool> EnsurePlaywrightReadyAsync(CancellationToken cancellationToken = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(_appShutdownCts.Token, cancellationToken);
+            return await PlaywrightBrowserHost.Instance.EnsureChromiumInstalledAsync(linked.Token).ConfigureAwait(false);
         }
 
         public static void ShowMainWindow()
@@ -197,9 +274,7 @@ namespace Notifier
             var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(m_mainWindow);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
-            
-            // Refresh list
-            m_mainWindow.LoadSites();
+            m_mainWindow.OnWindowShown();
         }
 
         private void ShowAddSiteWindow()
@@ -214,210 +289,6 @@ namespace Notifier
             m_mainWindow?.NavigateTo("Settings");
         }
 
-        public async Task PerformChecksAsync(bool forceNotification, bool isStartup = false)
-        {
-            if (_isChecking) return;
-            _isChecking = true;
-
-            try
-            {
-                var config = ConfigManager.Load();
-                if (config.Sites.Count == 0)
-                {
-                    if (isStartup || forceNotification)
-                    {
-                        _notifyIcon?.ShowBalloonTip(3000, "Site Notifier", "No sites configured. Right-click the tray icon to add a site.", System.Windows.Forms.ToolTipIcon.Info);
-                    }
-                    return;
-                }
-
-                var now = DateTime.Now;
-                var sitesToProcess = new List<SiteEntry>();
-                for (int i = 0; i < config.Sites.Count; i++)
-                {
-                    var site = config.Sites[i];
-                    bool isDue = site.NextCheck == null || site.NextCheck <= now;
-                    if (forceNotification || isStartup || isDue)
-                    {
-                        sitesToProcess.Add(site);
-                    }
-                }
-
-                if (sitesToProcess.Count == 0)
-                {
-                    return;
-                }
-
-                if (isStartup)
-                {
-                    _notifyIcon?.ShowBalloonTip(3000, "Site Notifier", $"App startup: Checking {sitesToProcess.Count} site(s)...", System.Windows.Forms.ToolTipIcon.Info);
-                }
-
-                var random = new Random();
-                int updatedCount = 0;
-                int errorCount = 0;
-                var updatedSites = new List<string>();
-
-                for (int i = 0; i < sitesToProcess.Count; i++)
-                {
-                    var site = sitesToProcess[i];
-
-                    // Jitter delay between sites (skipped for the very first site if force/startup)
-                    if (config.Settings.MaxJitterSeconds > 0 && (i > 0 || (!forceNotification && !isStartup)))
-                    {
-                        int jitterMs = random.Next(1, config.Settings.MaxJitterSeconds * 1000);
-                        await Task.Delay(jitterMs);
-                    }
-
-                    // Check if snapshot exists before checking
-                    string snapshotsDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                        "SiteNotifier",
-                        "Snapshots"
-                    );
-                    string snapshotPath = Path.Combine(snapshotsDir, $"{site.Id}.html");
-                    bool snapshotExists = File.Exists(snapshotPath);
-
-                    var result = await SiteChecker.CheckSiteAsync(site);
-                    site.LastChecked = DateTime.Now;
-                    
-                    // Schedule next check
-                    int intervalVal = site.UseCustomInterval ? site.CustomIntervalMinutes : config.Settings.CheckIntervalMinutes;
-                    site.NextCheck = DateTime.Now.AddMinutes(Math.Max(1, intervalVal));
-
-                    if (result.IsError)
-                    {
-                        errorCount++;
-                        site.LastStatus = "Error";
-                        site.LastStatusMessage = result.ErrorMessage;
-                        LogManager.AddLog(site.Id, site.Name, site.Url, "Error", result.ErrorMessage);
-                        if (forceNotification && !isStartup)
-                        {
-                            _notificationService?.ShowError(site.Name, result.ErrorMessage);
-                        }
-                    }
-                    else
-                    {
-                        if (result.HasChanged)
-                        {
-                            updatedCount++;
-                            _lastClickedUrl = site.Url;
-                            updatedSites.Add(site.Name);
-
-                            site.LastStatus = "Changed";
-                            site.LastStatusMessage = "Changes detected on the webpage.";
-                            site.PreviousContent = site.LastContent; // Move current content to previous
-                            site.LastContent = result.NewContent;
-                            site.LastContentHash = result.NewHash;
-
-                            LogManager.AddLog(site.Id, site.Name, site.Url, "Changed", "Changes detected on the webpage.");
-
-                            // For periodic background checks, notify immediately on each update
-                            if (!forceNotification && !isStartup)
-                            {
-                                _notificationService?.ShowUpdate(site.Name, site.Url);
-                            }
-                        }
-                        else
-                        {
-                            site.LastStatus = "Success";
-                            if (!snapshotExists)
-                            {
-                                site.LastStatusMessage = "Initial snapshot created. Monitoring started.";
-                                site.LastContent = result.NewContent;
-                                site.LastContentHash = result.NewHash;
-                                site.PreviousContent = string.Empty;
-                                LogManager.AddLog(site.Id, site.Name, site.Url, "Success", "Initial snapshot created. Monitoring started.");
-                            }
-                            else
-                            {
-                                site.LastStatusMessage = "Checked. No changes detected.";
-                                site.LastContent = result.NewContent;
-                                site.LastContentHash = result.NewHash;
-                                LogManager.AddLog(site.Id, site.Name, site.Url, "Success", "Checked. No changes detected.");
-                            }
-                        }
-                    }
-                }
-
-                // Save changes
-                ConfigManager.Save(config);
-
-                // Auto prune logs if enabled
-                if (config.Settings.AutoPruneLogs)
-                {
-                    LogManager.PruneLogs(config.Settings.PruneLogsDays);
-                }
-
-                // Play custom sound if updates detected
-                if (updatedCount > 0 && config.Settings.PlaySoundOnUpdate && !string.IsNullOrEmpty(config.Settings.CustomSoundPath))
-                {
-                    NotificationService.PlaySound(config.Settings.CustomSoundPath);
-                }
-
-                // Refresh MainWindow if it's currently open
-                m_mainWindow?.LoadSites();
-                m_mainWindow?.LoadLogs(); // Refresh logs if open
-
-                // Send summary notification for Startup or manual force checks
-                if (isStartup)
-                {
-                    string title = "Startup Check Complete";
-                    string msg = updatedCount > 0
-                        ? $"{updatedCount} site(s) updated:\n" + string.Join(", ", updatedSites)
-                        : $"All {sitesToProcess.Count} site(s) checked. Up to date.";
-                    
-                    var icon = updatedCount > 0 ? System.Windows.Forms.ToolTipIcon.Warning : System.Windows.Forms.ToolTipIcon.Info;
-                    _notifyIcon?.ShowBalloonTip(5000, title, msg, icon);
-                }
-                else if (forceNotification)
-                {
-                    string title = "Check Complete";
-                    string msg = updatedCount > 0
-                        ? $"{updatedCount} site(s) updated:\n" + string.Join(", ", updatedSites)
-                        : $"No changes detected across {sitesToProcess.Count} site(s) checked.";
-
-                    if (errorCount > 0)
-                    {
-                        msg += $" ({errorCount} check(s) failed)";
-                    }
-                    
-                    var icon = (updatedCount > 0 || errorCount > 0) ? System.Windows.Forms.ToolTipIcon.Warning : System.Windows.Forms.ToolTipIcon.Info;
-                    _notifyIcon?.ShowBalloonTip(5000, title, msg, icon);
-                }
-            }
-            catch (Exception ex)
-            {
-                if (forceNotification || isStartup)
-                {
-                    _notifyIcon?.ShowBalloonTip(5000, "Site Checker Error", ex.Message, System.Windows.Forms.ToolTipIcon.Warning);
-                }
-            }
-            finally
-            {
-                _isChecking = false;
-            }
-        }
-
-        private void OnBalloonTipClicked(object? sender, EventArgs e)
-        {
-            if (!string.IsNullOrEmpty(_lastClickedUrl))
-            {
-                try
-                {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = _lastClickedUrl,
-                        UseShellExecute = true
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"Failed to open URL: {ex.Message}");
-                }
-            }
-        }
-
         public static System.Drawing.Icon CreateAppIcon(int size = 16)
         {
             using var bitmap = new System.Drawing.Bitmap(size, size);
@@ -426,15 +297,13 @@ namespace Notifier
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 g.Clear(System.Drawing.Color.Transparent);
 
-                // Draw a blue circle background
-                using var bgBrush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(2, 132, 199)); // Sky-600
+                using var bgBrush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(2, 132, 199));
                 g.FillEllipse(bgBrush, 0, 0, size - 1, size - 1);
 
-                // Draw white letter 'N'
                 float fontSize = size * 9f / 16f;
                 using var font = new System.Drawing.Font("Segoe UI", fontSize, System.Drawing.FontStyle.Bold);
                 using var textBrush = new System.Drawing.SolidBrush(System.Drawing.Color.White);
-                
+
                 var sf = new System.Drawing.StringFormat
                 {
                     Alignment = System.Drawing.StringAlignment.Center,
@@ -445,22 +314,45 @@ namespace Notifier
             return System.Drawing.Icon.FromHandle(bitmap.GetHicon());
         }
 
-        private void ExitApp()
+        public async Task ExitAppAsync()
         {
+            if (Interlocked.Exchange(ref _isExiting, 1) != 0) return;
+
+            RollingFileLogger.Info("App", "Application exiting; disposing background services and Playwright browser.");
+
+            _appShutdownCts.Cancel();
+
             if (_notifyIcon != null)
             {
                 _notifyIcon.Visible = false;
                 _notifyIcon.Dispose();
+                _notifyIcon = null;
             }
+
+            _contextMenu?.Dispose();
+            _contextMenu = null;
 
             if (_appIcon != null)
             {
                 IntPtr hIcon = _appIcon.Handle;
                 _appIcon.Dispose();
                 DestroyIcon(hIcon);
+                _appIcon = null;
             }
 
-            // Close MainWindow (bypass intercept) and exit
+            NotificationService.DisposeSoundPlayer();
+
+            if (_monitoringEngine != null)
+            {
+                await _monitoringEngine.DisposeAsync();
+                _monitoringEngine = null;
+            }
+
+            await PlaywrightBrowserHost.Instance.DisposeAsync();
+            await RollingFileLogger.ShutdownAsync();
+
+            _appShutdownCts.Dispose();
+
             if (m_mainWindow != null)
             {
                 m_mainWindow.CanClose = true;
@@ -470,6 +362,4 @@ namespace Notifier
             this.Exit();
         }
     }
-
-
 }

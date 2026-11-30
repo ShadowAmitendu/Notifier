@@ -1,7 +1,7 @@
 using System;
 using System.Threading;
-using Microsoft.Windows.AppLifecycle;
 using Microsoft.UI.Dispatching;
+using Microsoft.Windows.AppLifecycle;
 
 namespace Notifier
 {
@@ -12,18 +12,14 @@ namespace Notifier
         {
             WinRT.ComWrappersSupport.InitializeComWrappers();
 
-            // Find or register the key instance
             var keyInstance = AppInstance.FindOrRegisterForKey("SiteUpdateNotifierSingleInstanceKey");
-
             if (!keyInstance.IsCurrent)
             {
-                // Redirect to the existing running instance
                 var activatedEventArgs = AppInstance.GetCurrent().GetActivatedEventArgs();
                 keyInstance.RedirectActivationToAsync(activatedEventArgs).AsTask().Wait();
-                return; // Exit the new instance immediately
+                return;
             }
 
-            // Otherwise, launch the app as normal
             Microsoft.UI.Xaml.Application.Start((p) =>
             {
                 var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
